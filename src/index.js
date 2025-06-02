@@ -15,19 +15,62 @@ import { createClient } from '@clickhouse/client';
 export const options = {
   url: {
     title: "URL",
-    description: "Clickhouse instance URL",
-    type: "string", 
+    description: "Clickhouse connection URL",
+    type: "string",
+    required: true
   },
   username: {
     title: "Username",
     type: "string",
+    required: true,
   },
   password: {
     title: "Password",
     type: "string",
-    secret: true
+    secret: true,
+    required: true,
   },
+};
 
+const clickhouseTypeToEvidenceType = function (dataType, defaultType = EvidenceType.STRING) {
+  switch (dataType) {
+    case 'Boolean':
+      return EvidenceType.BOOLEAN;
+    case 'UInt8':
+    case 'UInt16':
+    case 'UInt32':
+    case 'UInt64':
+    case 'Int8':
+    case 'Int16':
+    case 'Int32':
+    case 'Int64':
+    case 'Float32':
+    case 'Float64':
+    case 'Decimal':
+      return EvidenceType.NUMBER;
+    case 'Date':
+    case 'Date32':
+    case 'Date64':
+    case 'DateTime':
+    case 'DateTime32':
+    case 'DateTime64':
+      return EvidenceType.DATE;
+    default:
+      return defaultType;
+  }
+};
+
+const parseResult = function (result, evidenceType) {
+  switch (evidenceType) {
+    case EvidenceType.DATE:
+      return new Date(result);
+    case EvidenceType.NUMBER:
+      return Number(result);
+    case EvidenceType.BOOLEAN:
+      return parseBoolean(result);
+    default:
+      return result;
+  }
 };
 
 /**
@@ -48,74 +91,44 @@ export const getRunner = (options) => {
     password: options.password,
   });
 
-  return async (queryText, queryPath) => {
+  return async (queryText, _queryPath) => {
     try {
-      const rows = await client.query({
+      const query = await client.query({
         query: queryText,
-        format: 'JSONEachRow',
+        format: 'JSON',
       });
-      
-      const result = await rows.json();
 
-      // Transform the result into the expected output format
-      const output = {
-        rows: result,
-        columnTypes: Object.keys(result[0] || {}).map((key) => ({
-          name: key,
-          evidenceType: typeof result[0][key] === 'number' ? EvidenceType.NUMBER : EvidenceType.STRING,
-          typeFidelity: 'inferred',
-        })),
-        expectedRowCount: result.length,
+      const result = await query.json();
+
+      // Parse row values into an appropriate js type
+      const parsedRows = result.data.map((row) => {
+        const parsedRow = {};
+        result.meta.forEach((col, _index) => {
+          const value = row[col.name];
+          const evidenceType = clickhouseTypeToEvidenceType(col.type);
+          parsedRow[col.name] = parseResult(value, evidenceType);
+        });
+        return parsedRow;
+      });
+
+      // List the column types as Evidence types
+      const columnTypes = result.meta.map((col) => ({
+        name: col.name,
+        evidenceType: clickhouseTypeToEvidenceType(col.type),
+        typeFidelity: 'inferred'
+      }));
+
+      return {
+        expectedRowCount: result.data.length,
+        rows: parsedRows,
+        columnTypes: columnTypes,
       };
-
-      return output;
     } catch (error) {
       console.error('Error executing query:', error);
       throw error;
     }
   };
 };
-
-// Uncomment to use the advanced source interface
-// This uses the `yield` keyword, and returns the same type as getRunner, but with an added `name` and `content` field (content is used for caching)
-// sourceFiles provides an easy way to read the source directory to check for / iterate through files
-// /** @type {import("@evidence-dev/db-commons").ProcessSource<ConnectorOptions>} */
-// export async function* processSource(options, sourceFiles, utilFuncs) {
-//   yield {
-//     title: "some_demo_table",
-//     content: "SELECT * FROM some_demo_table", // This is ONLY used for caching
-//     rows: [], // rows can be an array
-//     columnTypes: [
-//       {
-//         name: "someInt",
-//         evidenceType: EvidenceType.NUMBER,
-//         typeFidelity: "inferred",
-//       },
-//     ],
-//   };
-//   yield {
-//     title: "some_demo_table",
-//     content: "SELECT * FROM some_demo_table", // This is ONLY used for caching
-//     rows: async function* () {}, // rows can be a generator function for returning batches of results (e.g. if an API is paginated, or database supports cursors)
-//     columnTypes: [
-//       {
-//         name: "someInt",
-//         evidenceType: EvidenceType.NUMBER,
-//         typeFidelity: "inferred",
-//       },
-//     ],
-//   };
-
-//  throw new Error("Process Source has not yet been implemented");
-// }
-
-/**
- * Implementing this function creates an "advanced" connector
- *
- *
- * @see https://docs.evidence.dev/plugins/creating-a-plugin/datasources#advanced-interface-generator-functions
- * @type {import("@evidence-dev/db-commons").GetRunner<ConnectorOptions>}
- */
 
 /** @type {import("@evidence-dev/db-commons").ConnectionTester<ConnectorOptions>} */
 export const testConnection = async (opts) => {
@@ -128,7 +141,7 @@ export const testConnection = async (opts) => {
   try {
     const result = await client.query({
       query: 'SELECT 1',
-      format: 'JSONEachRow',
+      format: 'JSON',
     });
 
     await result.json(); // Ensure the query is executed and result is fetched
